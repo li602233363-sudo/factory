@@ -5,8 +5,11 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 export type Vector3Like = [x: number, y: number, z: number] | THREE.Vector3
 
 export interface SceneOptions {
-  /** 场景背景色，默认 #16171d */
-  background?: THREE.ColorRepresentation
+  /**
+   * 场景背景色，默认 #ffffff
+   * 传 null 时不设置背景（画布透明，用于叠加在 Cesium 地球影像之上）
+   */
+  background?: THREE.ColorRepresentation | null
 }
 
 export interface CameraOptions {
@@ -25,6 +28,11 @@ export interface CameraOptions {
 export interface RendererOptions {
   /** 是否开启抗锯齿，默认 true */
   antialias?: boolean
+  /**
+   * 是否开启画布透明（alpha 通道），默认 false
+   * 地图模式下必须开启：three 画布以透明叠加的方式盖在 Cesium 地球影像之上
+   */
+  alpha?: boolean
   /** 设备像素比，默认 window.devicePixelRatio */
   pixelRatio?: number
   /** 画布宽度；不传时取容器 clientWidth */
@@ -97,7 +105,10 @@ export function toVector3(value: Vector3Like): THREE.Vector3 {
 export function createScene(options: SceneOptions = {}): THREE.Scene {
   const { background = 0xffffff } = options
   const scene = new THREE.Scene()
-  scene.background = new THREE.Color(background)
+  // null 表示不设置背景：画布保持全透明，透出底下 Cesium 的地球影像
+  if (background !== null) {
+    scene.background = new THREE.Color(background)
+  }
   return scene
 }
 
@@ -126,6 +137,7 @@ export function createCamera(
 
 /**
  * 创建 WebGL 渲染器，尺寸默认从容器读取，默认自动挂载 canvas
+ * 地图模式（alpha: true）下画布默认以全透明清除，正好透出底下 Cesium 的地球影像
  */
 export function createRenderer(
   container: HTMLElement,
@@ -133,13 +145,14 @@ export function createRenderer(
 ): THREE.WebGLRenderer {
   const {
     antialias = true,
+    alpha = false,
     pixelRatio = window.devicePixelRatio,
     width = container.clientWidth,
     height = container.clientHeight,
     appendToContainer = true,
   } = options
 
-  const renderer = new THREE.WebGLRenderer({ antialias })
+  const renderer = new THREE.WebGLRenderer({ antialias, alpha })
   renderer.setPixelRatio(pixelRatio)
   renderer.setSize(width, height)
 

@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "cesium": "^1.146.0",
     "element-plus": "^2.14.7",
     "three": "^0.186.1",
     "three-base-utils": "^1.1.4",

@@ -1,5 +1,6 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
-import { extname, join, relative } from 'node:path'
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { extname, join, relative, resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig, type Plugin } from 'vite'
 
@@ -85,10 +86,64 @@ function lfsModelGuard(): Plugin {
   }
 }
 
+/**
+ * 目录拷贝：Windows 下优先用 robocopy（Node fs.cpSync 复制大目录在 Windows 上会原生崩溃），
+ * 其他平台回退 fs.cpSync
+ */
+function copyDirSync(src: string, dst: string): void {
+  if (!existsSync(src)) return
+  mkdirSync(dst, { recursive: true })
+
+  if (process.platform === 'win32') {
+    const result = spawnSync('robocopy', [src, dst, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP'], { encoding: 'utf8' })
+    // robocopy 返回码：0 ~ 7 视为成功，>= 8 为失败
+    if (result.status !== null && result.status >= 8) {
+      throw new Error(`[copy-cesium] robocopy 失败，退出码 ${result.status}`)
+    }
+    return
+  }
+
+  cpSync(src, dst, { recursive: true, force: true })
+}
+
+/**
+ * 把 Cesium 运行所需的静态资源（Workers / Assets / Widgets / ThirdParty）
+ * 在 dev / build 启动前自动拷贝到 public/cesium，
+ * 与 src/three/map/cesium-bootstrap.ts 里设置的 window.CESIUM_BASE_URL 对应，
+ * 保证瓦片解码 worker 与内置贴图能正常加载
+ */
+function copyCesiumAssets(): Plugin {
+  const src = resolve(process.cwd(), 'node_modules/cesium/Build/Cesium')
+  const dst = resolve(process.cwd(), 'public/cesium')
+
+  return {
+    name: 'copy-cesium-assets',
+    buildStart() {
+      try {
+        copyDirSync(src, dst)
+        console.log('[copy-cesium] Cesium 静态资源已就绪 -> public/cesium')
+      } catch (error) {
+        console.warn('[copy-cesium] 静态资源拷贝失败：', error)
+      }
+    },
+  }
+}
+
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [vue(), lfsModelGuard()],
+  plugins: [vue(), lfsModelGuard(), copyCesiumAssets()],
   resolve: {
+    alias: [
+      {
+        /**
+         * 统一使用 Cesium 官方构建的 ESM 单文件，避免 Vite 处理其源码海量模块导致构建过慢
+         * 用正则精确匹配裸模块 id，避免误伤 'cesium/Build/Cesium/Widgets/widgets.css' 等子路径导入
+         * 类型检查不受影响：vue-tsc 仍按 node_modules/cesium/Source/Cesium.d.ts 解析
+         */
+        find: /^cesium$/,
+        replacement: resolve(process.cwd(), 'node_modules/cesium/Build/Cesium/index.js'),
+      },
+    ],
     /**
      * three-base-utils 自带一份 three@0.153，而应用用的是 three@0.186
      * 不做去重时页面里会存在两个 THREE 实例：

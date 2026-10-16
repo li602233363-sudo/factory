@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { getStationGroundInfo } from './assets/config/index.js'
+import { getStationGroundInfo, type GroundInfo } from './assets/config/index.js'
 import { loadTexture } from 'three-base-utils/loader';
 
 /**
@@ -10,6 +10,9 @@ import { loadTexture } from 'three-base-utils/loader';
 const GROUND_TILE_SIZE = 40;
 
 export class CreateCommunityOutline {
+  /** 创建好的地面网格（base 场景把它加入 scene） */
+  self!: THREE.Mesh
+
   constructor() {
     this.init();
   }
@@ -27,7 +30,7 @@ export class CreateCommunityOutline {
     return ground;
   }
   getGroundShape() {
-    const info = {
+    const info: GroundInfo = {
       outline: [
         [-260, 0, -200],
         [260, 0, -200],

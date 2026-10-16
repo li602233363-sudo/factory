@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Cesium 静态资源（由 vite.config.ts 的 copy-cesium-assets 插件自动生成）
+public/cesium

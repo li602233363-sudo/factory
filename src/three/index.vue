@@ -5,6 +5,10 @@ import ThreeBase from './base/index'
 import type { LoadProgress } from './model/index'
 
 const containerRef = ref<HTMLDivElement | null>(null)
+// Cesium 真实地球底图容器（three 画布以透明叠加的方式盖在其上）
+const cesiumRef = ref<HTMLDivElement | null>(null)
+// 地图模式开关：切换时销毁并重建场景
+const mapEnabled = ref(true)
 
 let three: ThreeBase | null = null
 
@@ -34,9 +38,12 @@ function startScene() {
 
   three?.dispose()
   containerRef.value.innerHTML = ''
+  if (cesiumRef.value) cesiumRef.value.innerHTML = ''
 
   three = new ThreeBase(containerRef.value, {
     onProgress: handleProgress,
+    // 传入容器即启用地图模式（底图加载失败时自动降级为纯三维场景）
+    mapContainer: mapEnabled.value ? cesiumRef.value ?? undefined : undefined,
   })
   three
     .init()
@@ -45,6 +52,11 @@ function startScene() {
       loading.value = false
     })
     .catch(handleError)
+}
+
+function handleMapToggle(enabled: boolean | string | number) {
+  mapEnabled.value = Boolean(enabled)
+  startScene()
 }
 
 onMounted(() => {
@@ -58,7 +70,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="containerRef" class="three-container"></div>
+  <div class="scene-root">
+    <div ref="cesiumRef" class="cesium-container"></div>
+    <div ref="containerRef" class="three-container"></div>
+  </div>
+
+  <!-- 地图模式开关：悬浮在场景右上角 -->
+  <div class="scene-toolbar">
+    <el-switch
+      :model-value="mapEnabled"
+      active-text="地图模式"
+      inactive-text="纯三维"
+      @change="handleMapToggle"
+    />
+  </div>
 
   <div v-if="loading || errorMsg" class="loading-mask">
     <div class="loading-panel">
@@ -88,14 +113,33 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 场景根容器：Cesium 底图 + three 透明叠加层，两者铺满并纵向压叠 */
+.scene-root {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+
+.cesium-container {
+  position: absolute;
+  inset: 0;
+}
+
 .three-container {
-  width: 100%;
-  height: 100svh;
+  position: absolute;
+  inset: 0;
   overflow: hidden;
 }
 
 .three-container :deep(canvas) {
   display: block;
+}
+
+.scene-toolbar {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  z-index: 10;
 }
 
 .loading-mask {
