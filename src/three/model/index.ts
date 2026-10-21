@@ -1,17 +1,37 @@
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import type { Object3D } from 'three'
 
 export interface ModelItem {
   /** 模型名称（用于进度提示） */
   name: string
   /** 模型地址 */
   url: string
+  /**
+   * 加载完成后需要从模型中移除的节点名（精确匹配，连同其子树一起移除）
+   * 用于模型内部把不需要的构件单独成组导出的情况，
+   * 例如车间模型里的房顶与厂房是两个独立构件，加载时只保留厂房
+   */
+  excludeNodes?: string[]
+  /**
+   * 网格排布：在地面范围内按 columns × rows 均匀铺开
+   * 同一模型只加载 / 解析一次，多份实例共用几何体与材质（InstancedMesh），
+   * 适合“厂区地面上均匀摆 N 个厂房”这类需求
+   */
+  grid?: {
+    /** 沿 x 方向的列数 */
+    columns: number
+    /** 沿 z 方向的行数 */
+    rows: number
+  }
 }
 
 export interface ModelLoadResult {
   name: string
   url: string
   gltf: GLTF
+  /** 该模型的网格排布配置（未配置时只创建一份） */
+  grid?: ModelItem['grid']
 }
 
 export interface LoadProgress {
@@ -30,15 +50,29 @@ export interface LoadProgress {
  * 集中管理初始化需要加载的模型名称与地址
  */
 export const modelList: ModelItem[] = [
+  // 当前场景只摆厂房：士兵 / CNC 需要时再打开
+  // {
+  //   name: 'Soldier.glb',
+  //   url: `${import.meta.env.BASE_URL}gltf/Soldier.glb`,
+  // },
   {
-    name: 'Soldier.glb',
-    url: `${import.meta.env.BASE_URL}gltf/Soldier.glb`,
-  },
-  {
-    name: 'newCnc5.glb',
+    name: '机器',
     url: `${import.meta.env.BASE_URL}models/newCnc5.glb`,
   },
-  { name: '车间', url: `${import.meta.env.BASE_URL}models/chejian3.glb` },
+  {
+    name: '车间',
+    url: `${import.meta.env.BASE_URL}models/chejian3.glb`,
+    // 该 GLB 里房顶是与厂房分开的独立构件：下面三个 Group 是重叠的穹顶（房顶），
+    // 整体位于地面以下（约 y = -824 ~ -631），加载后直接剔除，只保留厂房主体
+    excludeNodes: [
+      'Group-1315655-216-62',
+      'Group-1315655-218-992',
+      'Group-1315655-184-194',
+    ],
+    // 在厂区地面上按 4 列 × 2 行均匀铺 8 个厂房
+    // 只下载 / 解析一次，8 份实例共用同一份几何体与材质
+    grid: { columns: 4, rows: 2 },
+  },
   // { name: 'CNC', url: `${import.meta.env.BASE_URL}models/cnc.glb` },
 ]
 
@@ -118,6 +152,23 @@ async function describeLoadFailure(url: string, error: unknown): Promise<string>
 }
 
 /**
+ * 按名称精确移除模型中的节点（连同其子树）
+ * 名称需与 GLTFLoader 解析后的 object.name 一致
+ * @returns 实际移除的节点数量（便于排查名称不匹配的情况）
+ */
+function removeNodesByName(root: Object3D, names?: string[]): number {
+  if (!names?.length) return 0
+
+  // 先收集再移除，避免在 traverse 过程中修改子节点列表
+  const targets: Object3D[] = []
+  root.traverse(object => {
+    if (names.includes(object.name)) targets.push(object)
+  })
+  targets.forEach(object => object.removeFromParent())
+  return targets.length
+}
+
+/**
  * 批量加载 glTF / GLB 模型
  * 模型清单直接使用本模块的 modelList，无需调用方传入
  * 每个文件权重相同，按文件维度汇总总进度
@@ -149,9 +200,16 @@ export function loadGLTFModels(
         loader.load(
           model.url,
           gltf => {
+            // 剔除模型里不需要的构件（如车间的房顶）
+            const removed = removeNodesByName(gltf.scene, model.excludeNodes)
+            if (import.meta.env.DEV && model.excludeNodes?.length) {
+              console.info(
+                `[model] ${model.name} 已剔除 ${removed} 个节点（共配置 ${model.excludeNodes.length} 个名称）`,
+              )
+            }
             shares[index] = 1
             report(model.name)
-            resolve({ name: model.name, url: model.url, gltf })
+            resolve({ name: model.name, url: model.url, gltf, grid: model.grid })
           },
           event => {
             if (event.total > 0) {

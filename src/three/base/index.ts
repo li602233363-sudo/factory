@@ -15,6 +15,14 @@ import {
 } from '../model/index'
 import { CreateCommunityOutline } from '../dimian/index'
 import type { CesiumMap } from '../map/CesiumMap'
+import { createGridPlacements, type GridPlacement } from '../utils/layout'
+
+/** 模型落地时统一保留的离地间隙（相对地面 y = 0） */
+const MODEL_GROUND_CLEARANCE = 0.2
+/** 参与“落地”计算的网格最少顶点数：低于该值且尺寸很小的视为导出碎片 */
+const MIN_BOUNDS_VERTEX_COUNT = 12
+/** 参与“落地”计算的网格最小包围盒对角线，低于该值视为导出碎片 */
+const MIN_BOUNDS_FRAGMENT_SIZE = 1
 
 export interface ThreeBaseOptions {
   /** 加载进度回调 */
@@ -52,6 +60,13 @@ export default class ThreeBase {
 
   /** 地图模式下的 Cesium 底图（initMap 完成前为 null） */
   map: CesiumMap | null = null
+
+  /**
+   * 实例代数：每次 dispose()（场景重建 / 组件卸载）自增，
+   * 用于让等待 `await import('cesium')` / 底图初始化的旧实例自动作废，
+   * 避免它在同一个容器里叠建第二个 Viewer。
+   */
+  private generation = 0
 
   constructor(container: HTMLElement, options: ThreeBaseOptions = {}) {
     this.container = container
@@ -93,17 +108,48 @@ export default class ThreeBase {
     // const grid = new THREE.GridHelper(20, 20, 0x444444, 0x2a2a2a)
     // this.scene.add(grid)
 
+    // 地面（先创建：模型的均匀排布以地面范围为准）
+    const ground = new CreateCommunityOutline().self
+    this.scene.add(ground)
+    ground.updateMatrixWorld(true)
+    const groundBounds = new THREE.Box3().setFromObject(ground)
+
     // 初始加载指定模型（模型清单由 model 模块内部的 modelList 提供）
     const results = await loadGLTFModels(this.onProgress)
     this.modelResults = results
-    // results.forEach((result, index) => {
-    //   const model = result.gltf.scene
-    //   // 两个模型沿 x 轴并排摆放，间距 3
-    //   model.position.x = (index - (results.length - 1) / 2) * 3
-    //   this.scene.add(model)
-    // })
-    // 地面
-    this.scene.add(new CreateCommunityOutline().self)
+    results.forEach(result => {
+      const model = result.gltf.scene
+
+      // 统一抬高到地面（y = 0）之上：
+      // 先量取模型自身的包围盒底部 y，再把整模型往上抬，
+      // 使其最低点落在 MODEL_GROUND_CLEARANCE 处，适配不同尺寸的模型。
+      // CAD 导出的模型常夹带零星碎片（例如 6 个顶点的小三角面），
+      // 它们可能落到地面以下很远，会把包围盒拉低导致整个模型被抬得过高，
+      // 因此量取落地高度时忽略这类又小又少顶点的碎片。
+      model.updateMatrixWorld(true)
+      const bounds = this.measureModelBounds(model)
+      const lift = MODEL_GROUND_CLEARANCE - bounds.min.y
+      const size = bounds.getSize(new THREE.Vector3())
+
+      // 没有配置网格：只创建一份，放在原点（保持模型自身坐标系）
+      if (!result.grid) {
+        model.position.y += lift
+        this.scene.add(model)
+        return
+      }
+
+      // 配置了网格：按地面范围均匀铺成 columns × rows
+      // 长条形厂房放不进单元格时会自动旋转 90°；
+      // 多份实例用 InstancedMesh 复用同一份几何体与材质，不会把百兆模型复制 N 份
+      const placements = createGridPlacements({
+        area: groundBounds,
+        footprint: new THREE.Vector2(size.x, size.z),
+        center: bounds.getCenter(new THREE.Vector3()),
+        columns: result.grid.columns,
+        rows: result.grid.rows,
+      })
+      this.addInstancedModel(model, placements, lift)
+    })
 
     // 地图底图异步加载（不阻塞主场景，ready 之前每帧只渲染 three）
     this.initMap()
@@ -119,19 +165,93 @@ export default class ThreeBase {
   private async initMap(): Promise<void> {
     const container = this.mapContainer
     if (!container) return
+    const generation = this.generation
 
     try {
       // 动态 import：未启用地图模式的项目不会把 Cesium 打进主包
       const { CesiumMap } = await import('../map/CesiumMap')
-      if (container !== this.mapContainer) return // 等待期间已被销毁 / 重建
+      // 等待动态 import 期间本实例可能已被销毁 / 重建（mapContainer 是同一个 DOM，
+      // 无法据此区分新旧实例，需用代数 generation 判断）
+      if (generation !== this.generation || container !== this.mapContainer) return
 
       const map = new CesiumMap(container)
       this.map = map
       await map.init()
+
+      // init 完成后本实例若已被销毁 / 重建：回收刚创建的地图，避免容器残留 Viewer
+      if (generation !== this.generation) {
+        map.dispose()
+        if (this.map === map) this.map = null
+        return
+      }
     } catch (error) {
+      // 等待期间已被销毁 / 重建：这本就不是本实例的初始化错误，静默丢弃
+      if (generation !== this.generation) return
       console.error('[ThreeBase] 地图初始化失败，继续以三维模式运行', error)
       this.map = null
     }
+  }
+
+  /**
+   * 量取模型的包围盒，用于“落地”与居中对齐
+   * CAD 导出的模型常夹带零星碎片（例如 6 个顶点的小三角面），
+   * 它们可能落到地面以下很远，会把包围盒拉低导致整个模型被抬得过高，
+   * 因此忽略这类又小又少顶点的碎片
+   */
+  private measureModelBounds(root: THREE.Object3D): THREE.Box3 {
+    const bounds = new THREE.Box3()
+    root.traverse(object => {
+      if (!(object instanceof THREE.Mesh)) return
+      const position = object.geometry?.getAttribute('position')
+      if (!position) return
+
+      const objectBounds = new THREE.Box3().setFromObject(object)
+      const diagonal = objectBounds.getSize(new THREE.Vector3()).length()
+      const isFragment =
+        position.count < MIN_BOUNDS_VERTEX_COUNT && diagonal < MIN_BOUNDS_FRAGMENT_SIZE
+      if (isFragment) return
+
+      bounds.union(objectBounds)
+    })
+    // 全部都是碎片等极端情况下，退回整模型包围盒，保证仍有基准
+    if (bounds.isEmpty()) bounds.setFromObject(root)
+    return bounds
+  }
+
+  /**
+   * 用 InstancedMesh 把同一模型在场景中铺开成多份实例
+   * 几何体与材质全程只保留一份，每份实例只多一组实例矩阵，
+   * 避免 clone 出上千个网格导致 draw call 成倍增长
+   */
+  private addInstancedModel(source: THREE.Object3D, placements: GridPlacement[], lift: number) {
+    // 实例矩阵需要网格相对模型根节点的世界矩阵，先刷新一次
+    source.updateMatrixWorld(true)
+
+    // 每个实例的世界矩阵 = 摆放变换（平移 + 绕 y 旋转）× 网格自身的矩阵
+    const matrix = new THREE.Matrix4()
+    source.traverse(object => {
+      if (!(object instanceof THREE.Mesh)) return
+      // 骨骼网格无法直接实例化（厂房这类静态模型用不到，安全跳过）
+      if ((object as THREE.SkinnedMesh).isSkinnedMesh) return
+
+      const instanced = new THREE.InstancedMesh(
+        object.geometry,
+        object.material,
+        placements.length,
+      )
+      placements.forEach((placement, index) => {
+        matrix.makeRotationY(placement.rotationY)
+        matrix.setPosition(placement.position.x, placement.position.y + lift, placement.position.z)
+        matrix.multiply(object.matrixWorld)
+        instanced.setMatrixAt(index, matrix)
+      })
+      instanced.instanceMatrix.needsUpdate = true
+      instanced.castShadow = object.castShadow
+      instanced.receiveShadow = object.receiveShadow
+      // 实例分散在整个地面上，必须按全部实例重算包围球，否则会被视锥误剔除
+      instanced.computeBoundingSphere()
+      this.scene.add(instanced)
+    })
   }
 
   // 后期处理
@@ -162,6 +282,8 @@ export default class ThreeBase {
   }
 
   dispose() {
+    // 代数自增：让仍在等待动态 import / 底图初始化的异步流程作废
+    this.generation++
     // 0. 销毁地图（Cesium viewer：停内部循环、释放 GPU / WebGL）
     this.map?.dispose()
     this.map = null

@@ -46,6 +46,19 @@ export class CesiumMap {
     this.config = { ...mapConfig, ...overrides }
   }
 
+  /**
+   * 判断指定 Viewer 是否仍归本实例所有且尚未被销毁。
+   *
+   * init() 内有多处 await（影像 / 地形 / 海拔采样，常触发网络请求），
+   * 期间可能被 dispose() 销毁（切换「纯三维 / 地图模式」、组件卸载、HMR 重载等）。
+   * 若销毁后仍继续使用旧 viewer，会触发 Cesium 的
+   * 「Cannot read properties of undefined (reading 'scene')」崩溃
+   * （Viewer.scene 读取 _cesiumWidget，而 destroy() 将其置为 undefined）。
+   */
+  private alive(viewer: Cesium.Viewer): boolean {
+    return !this.disposed && this.viewer === viewer && !viewer.isDestroyed()
+  }
+
   async init(): Promise<void> {
     const { center, scale, ionToken } = this.config
 
@@ -81,11 +94,15 @@ export class CesiumMap {
     if (scene.moon) scene.moon.show = false
 
     await this.setupImagery()
+    if (!this.alive(viewer)) return // 等待期间已被销毁，中止初始化
     await this.setupTerrain()
+    if (!this.alive(viewer)) return // 等待期间已被销毁，中止初始化
     await this.setupOsmBuildings()
+    if (!this.alive(viewer)) return // 等待期间已被销毁，中止初始化
 
     // 采样锚点处的真实海拔，用于厂区贴地
     const groundHeight = await this.sampleGroundHeight(center.lng, center.lat)
+    if (!this.alive(viewer)) return // 采样期间已被销毁，中止初始化
     center.height = groundHeight
 
     this.anchor = new GeoAnchor({
@@ -97,6 +114,7 @@ export class CesiumMap {
     })
 
     // 初始视野：俯视锚点，three 相机接管后每帧被镜像覆盖
+    if (!this.alive(viewer)) return
     const frustum = viewer.camera.frustum as Cesium.PerspectiveFrustum
     frustum.fov = this.config.fov * DEG2RAD
 
@@ -316,9 +334,11 @@ export class CesiumMap {
    * @returns 是否同步成功（未就绪 / 已销毁时返回 false）
    */
   syncFromThreeCamera(threeCamera: THREE.PerspectiveCamera): boolean {
-    if (!this.ready || this.disposed || !this.viewer || !this.anchor) return false
+    const viewer = this.viewer
+    if (!this.ready || this.disposed || !viewer || !this.anchor) return false
+    if (viewer.isDestroyed()) return false // 兜底：销毁后不再触碰 camera
 
-    const frustum = this.viewer.camera.frustum as Cesium.PerspectiveFrustum
+    const frustum = viewer.camera.frustum as Cesium.PerspectiveFrustum
     const aspect = Number.isFinite(threeCamera.aspect) ? threeCamera.aspect : 1
     // three fov 为「垂直」视场角；Cesium frustum.fov 在宽 >= 高时表示「水平」FOV，
     // 需按宽高比换算后再赋值，否则两层投影比例不一致，平移时会分层错位
@@ -326,18 +346,22 @@ export class CesiumMap {
     frustum.aspectRatio = aspect
     frustum.fov = aspect >= 1 ? 2 * Math.atan(Math.tan(vfov / 2) * aspect) : vfov
 
-    syncCesiumFromThree(this.viewer.camera, threeCamera, this.anchor)
+    syncCesiumFromThree(viewer.camera, threeCamera, this.anchor)
     return true
   }
 
   /** 渲染一帧底图（由 three 的渲染循环每帧调用） */
   render(): void {
     if (!this.ready || this.disposed) return
-    this.viewer?.render()
+    const viewer = this.viewer
+    if (!viewer || viewer.isDestroyed()) return // 兜底：销毁后不再渲染
+    viewer.render()
   }
 
   resize(): void {
-    if (this.viewer && !this.disposed) this.viewer.resize()
+    const viewer = this.viewer
+    if (!viewer || this.disposed || viewer.isDestroyed()) return
+    viewer.resize()
   }
 
   // ---------------- 销毁 ----------------
