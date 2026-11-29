@@ -67,3 +67,97 @@ export function createGridPlacements(options: GridPlacementOptions): GridPlaceme
 
   return placements
 }
+
+/** 把模型摆进目标模型（车间）每一份实例内部所需的参数 */
+export interface InteriorPlacementOptions {
+  /** 目标模型（车间）的每一份实例摆放 */
+  buildings: GridPlacement[]
+  /** 目标模型单份实例未旋转时的占地尺寸（x 向宽、z 向深） */
+  buildingFootprint: THREE.Vector2
+  /** 目标模型自身包围盒中心（模型局部坐标） */
+  buildingCenter: THREE.Vector3
+  /** 内嵌模型未旋转时的占地尺寸（x 向宽、z 向深） */
+  footprint: THREE.Vector2
+  /** 内嵌模型自身包围盒中心（模型局部坐标） */
+  center: THREE.Vector3
+  /** 每个实例内部沿 x 方向的列数 */
+  columns: number
+  /** 每个实例内部沿 z 方向的行数 */
+  rows: number
+  /** 内墙留边：相对目标实例宽 / 深的比例，默认 0.05 */
+  marginRatio?: number
+}
+
+/**
+ * 把模型摆进目标模型（车间）的每一份实例内部
+ * - 每份实例内部按 columns × rows 均匀铺开，朝向跟随目标实例（车间转 90° 时一起转）
+ * - 每份实例四周按 marginRatio 向内收一圈，保证内嵌模型不穿墙、也留出通道
+ * - 返回的 position.y 恒为 0，落地高度仍由调用方统一处理（与 createGridPlacements 一致）
+ */
+export function createInteriorPlacements(options: InteriorPlacementOptions): GridPlacement[] {
+  const {
+    buildings,
+    buildingFootprint,
+    buildingCenter,
+    footprint,
+    center,
+    columns,
+    rows,
+    marginRatio = 0.05,
+  } = options
+
+  // 留边比例做一次收敛，避免传入异常值时可用范围变成负数
+  const margin = Math.min(Math.max(marginRatio, 0), 0.49)
+
+  // 车间内部可用范围：向内收一圈，避免内嵌模型穿进墙体
+  const usableWidth = buildingFootprint.x * (1 - margin * 2)
+  const usableDepth = buildingFootprint.y * (1 - margin * 2)
+  const cellWidth = usableWidth / columns
+  const cellDepth = usableDepth / rows
+
+  // 内嵌模型放不进单元格时尝试转 90°（判定方式与 createGridPlacements 保持一致）
+  let localRotation = 0
+  if (footprint.x > cellWidth || footprint.y > cellDepth) {
+    if (footprint.y <= cellWidth && footprint.x <= cellDepth) {
+      localRotation = Math.PI / 2
+    } else {
+      console.warn(
+        `[layout] 车间内部单元格 ${cellWidth.toFixed(1)} × ${cellDepth.toFixed(1)} 放不下 ` +
+          `${footprint.x.toFixed(1)} × ${footprint.y.toFixed(1)} 的模型，实例之间会重叠`,
+      )
+    }
+  }
+
+  const up = new THREE.Vector3(0, 1, 0)
+  const offset = new THREE.Vector3()
+  const placements: GridPlacement[] = []
+
+  buildings.forEach(building => {
+    // 车间实例的几何中心（世界坐标）= 实例原点 + 旋转后的模型中心
+    const buildingCenterWorld = buildingCenter
+      .clone()
+      .applyAxisAngle(up, building.rotationY)
+      .add(building.position)
+
+    // 内嵌模型几何中心相对自身原点的偏移：朝向跟随车间，再叠加自身的 90° 旋转
+    const centerOffset = center
+      .clone()
+      .applyAxisAngle(up, building.rotationY + localRotation)
+
+    for (let row = 0; row < rows; row++) {
+      for (let column = 0; column < columns; column++) {
+        // 单元格中心：先算车间内部范围里的局部偏移，再按车间朝向转到世界坐标
+        const x = (column + 0.5) * cellWidth - usableWidth / 2
+        const z = (row + 0.5) * cellDepth - usableDepth / 2
+        offset.set(x, 0, z).applyAxisAngle(up, building.rotationY)
+
+        placements.push({
+          position: buildingCenterWorld.clone().add(offset).sub(centerOffset),
+          rotationY: building.rotationY + localRotation,
+        })
+      }
+    }
+  })
+
+  return placements
+}

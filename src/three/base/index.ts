@@ -11,11 +11,16 @@ import { createAmbientLight, createDirectionalLight } from '../utils/light'
 import {
   loadGLTFModels,
   type LoadProgress,
+  type ModelInsideRule,
   type ModelLoadResult,
 } from '../model/index'
 import { CreateCommunityOutline } from '../dimian/index'
 import type { CesiumMap } from '../map/CesiumMap'
-import { createGridPlacements, type GridPlacement } from '../utils/layout'
+import {
+  createGridPlacements,
+  createInteriorPlacements,
+  type GridPlacement,
+} from '../utils/layout'
 
 /** 模型落地时统一保留的离地间隙（相对地面 y = 0） */
 const MODEL_GROUND_CLEARANCE = 0.2
@@ -23,6 +28,18 @@ const MODEL_GROUND_CLEARANCE = 0.2
 const MIN_BOUNDS_VERTEX_COUNT = 12
 /** 参与“落地”计算的网格最小包围盒对角线，低于该值视为导出碎片 */
 const MIN_BOUNDS_FRAGMENT_SIZE = 1
+/** 实例化后整片模型的三角形数告警阈值：超过后建议减少实例数或换低模 */
+const INSTANCE_TRIANGLE_WARN = 5_000_000
+
+/** 已摆放模型的关键信息：供内嵌模型（如机器摆进车间）定位使用 */
+interface PlacedModelInfo {
+  /** 模型每一份实例的摆放（原点位置 + 绕 y 旋转） */
+  placements: GridPlacement[]
+  /** 单份实例未旋转时的占地尺寸（x 向宽、z 向深） */
+  footprint: THREE.Vector2
+  /** 模型自身包围盒中心（模型局部坐标） */
+  center: THREE.Vector3
+}
 
 export interface ThreeBaseOptions {
   /** 加载进度回调 */
@@ -117,7 +134,14 @@ export default class ThreeBase {
     // 初始加载指定模型（模型清单由 model 模块内部的 modelList 提供）
     const results = await loadGLTFModels(this.onProgress)
     this.modelResults = results
+    // 第一遍：摆放模型自身（车间等），并记录每份实例的位置 / 朝向 / 占地，
+    // 供第二遍把机器等内嵌模型摆进这些实例内部
+    const placedModels = new Map<string, PlacedModelInfo>()
+
     results.forEach(result => {
+      // 内嵌模型（inside）要等目标模型摆好，留到第二遍处理
+      if (result.inside) return
+
       const model = result.gltf.scene
 
       // 统一抬高到地面（y = 0）之上：
@@ -135,6 +159,12 @@ export default class ThreeBase {
       if (!result.grid) {
         model.position.y += lift
         this.scene.add(model)
+        // 单份模型保持自身坐标系（原点即模型原点，不旋转），同样登记供内嵌模型使用
+        placedModels.set(result.name, {
+          placements: [{ position: new THREE.Vector3(), rotationY: 0 }],
+          footprint: new THREE.Vector2(size.x, size.z),
+          center: bounds.getCenter(new THREE.Vector3()),
+        })
         return
       }
 
@@ -149,6 +179,47 @@ export default class ThreeBase {
         rows: result.grid.rows,
       })
       this.addInstancedModel(model, placements, lift)
+      placedModels.set(result.name, {
+        placements,
+        footprint: new THREE.Vector2(size.x, size.z),
+        center: bounds.getCenter(new THREE.Vector3()),
+      })
+    })
+
+    // 第二遍：把 inside 配置的模型（如机器）摆进目标模型（车间）的每一份实例内部
+    results.forEach(result => {
+      const rule = result.inside
+      if (!rule) return
+
+      const target = placedModels.get(rule.target)
+      if (!target) {
+        console.warn(`[model] ${result.name} 的 inside.target「${rule.target}」不存在，已跳过`)
+        return
+      }
+
+      const model = result.gltf.scene
+      model.updateMatrixWorld(true)
+      const bounds = this.measureModelBounds(model)
+      const lift = MODEL_GROUND_CLEARANCE - bounds.min.y
+      const size = bounds.getSize(new THREE.Vector3())
+
+      const placements = createInteriorPlacements({
+        buildings: target.placements,
+        buildingFootprint: target.footprint,
+        buildingCenter: target.center,
+        footprint: new THREE.Vector2(size.x, size.z),
+        center: bounds.getCenter(new THREE.Vector3()),
+        columns: rule.columns,
+        rows: rule.rows,
+        marginRatio: rule.marginRatio,
+      })
+
+      // 内嵌模型全在车间内部：关闭投影，避免实例数把阴影开销放大 N 倍
+      this.addInstancedModel(model, placements, lift, { castShadow: false })
+
+      if (import.meta.env.DEV) {
+        this.reportInstanceCost(result.name, model, placements.length, rule)
+      }
     })
 
     // 地图底图异步加载（不阻塞主场景，ready 之前每帧只渲染 three）
@@ -223,7 +294,16 @@ export default class ThreeBase {
    * 几何体与材质全程只保留一份，每份实例只多一组实例矩阵，
    * 避免 clone 出上千个网格导致 draw call 成倍增长
    */
-  private addInstancedModel(source: THREE.Object3D, placements: GridPlacement[], lift: number) {
+  private addInstancedModel(
+    source: THREE.Object3D,
+    placements: GridPlacement[],
+    lift: number,
+    /**
+     * 可选的渲染覆盖项
+     * castShadow：内嵌在车间内部的模型看不见投影，关掉可省下 N 倍阴影绘制
+     */
+    options: { castShadow?: boolean } = {},
+  ) {
     // 实例矩阵需要网格相对模型根节点的世界矩阵，先刷新一次
     source.updateMatrixWorld(true)
 
@@ -246,12 +326,50 @@ export default class ThreeBase {
         instanced.setMatrixAt(index, matrix)
       })
       instanced.instanceMatrix.needsUpdate = true
-      instanced.castShadow = object.castShadow
+      // 实例矩阵只写一次：标记为静态用途，避免每帧回传整块矩阵缓冲
+      instanced.instanceMatrix.setUsage(THREE.StaticDrawUsage)
+      // 实例位置固定，关掉矩阵自更新，省掉每帧的矩阵合成
+      instanced.matrixAutoUpdate = false
+      instanced.updateMatrix()
+      instanced.castShadow = options.castShadow ?? object.castShadow
       instanced.receiveShadow = object.receiveShadow
       // 实例分散在整个地面上，必须按全部实例重算包围球，否则会被视锥误剔除
       instanced.computeBoundingSphere()
       this.scene.add(instanced)
     })
+  }
+
+  /**
+   * DEV 下统计实例化后的渲染成本（单份面数 × 实例数）
+   * 数量超出阈值时给出提示，便于按需调整 inside.columns / inside.rows
+   */
+  private reportInstanceCost(
+    name: string,
+    source: THREE.Object3D,
+    count: number,
+    rule: ModelInsideRule,
+  ) {
+    let triangles = 0
+    source.traverse(object => {
+      if (!(object instanceof THREE.Mesh)) return
+      if ((object as THREE.SkinnedMesh).isSkinnedMesh) return
+      const geometry = object.geometry
+      const index = geometry.getIndex()
+      triangles += (index ? index.count : geometry.attributes.position.count) / 3
+    })
+
+    const total = Math.round(triangles * count)
+    console.info(
+      `[model] ${name}：每间 ${rule.columns} × ${rule.rows} 台，共 ${count} 个实例，` +
+        `约 ${(total / 10000).toFixed(1)} 万面（单份 ${(triangles / 10000).toFixed(1)} 万面）`,
+    )
+
+    if (total > INSTANCE_TRIANGLE_WARN) {
+      console.warn(
+        `[model] ${name} 实例化后约 ${(total / 10000).toFixed(1)} 万面，已超过 ` +
+          `${(INSTANCE_TRIANGLE_WARN / 10000).toFixed(0)} 万面，建议减少 inside.columns / inside.rows 或换低模`,
+      )
+    }
   }
 
   // 后期处理
